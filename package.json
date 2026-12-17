@@ -1,0 +1,9 @@
+{
+  "name": "local-pechakucha-voice",
+  "version": "1.0.0",
+  "description": "Minecraft Bedrock proximity voice chat server for LocalPechakucha_BP",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
