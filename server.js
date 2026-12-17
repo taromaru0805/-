@@ -7,10 +7,19 @@ const WEB_PORT = Number(process.env.PORT || 3000);
 const MC_WS_PORT = Number(process.env.MC_WS_PORT || 8080);
 const RELAY_URL = (process.env.RELAY_URL || "").replace(/\/$/, "");
 const RELAY_KEY = process.env.RELAY_KEY || "";
+const HOST_PIN = process.env.HOST_PIN || "0404";
 
-// 最新のプレイヤー座標マップ: name -> { name, x, y, z, yaw, updatedAt }
+// 最新のプレイヤー座標マップ: name -> { name, x, y, z, yaw, wallMask, updatedAt }
 const mcPositions = new Map();
 let mcConnected = false;
+
+// ホスト管理のルール設定（全参加者の画面と音声ルールに即座に反映）
+const roomSettings = {
+    showCoords: true,
+    showDist: true,
+    showWall: true,
+    maxDist: 20
+};
 
 // ============================================================
 // 軽量 WebSocket サーバーヘルパー (RFC 6455 / 外部パッケージ不要)
@@ -215,6 +224,11 @@ function handleMcMessage(msgText, client) {
         if (cmdMeta.kind === "testfor" && Array.isArray(body.victim)) {
             latestVictimNames = body.victim;
             sendMcCmd(client, "querytarget @a", "querytarget");
+        } else if (cmdMeta.kind === "wall" && typeof body.statusMessage === "string") {
+            const m = body.statusMessage.match(/lpk_wall:\s*(-?\d+)/);
+            if (m && mcPositions.has(cmdMeta.name)) {
+                mcPositions.get(cmdMeta.name).wallMask = Number(m[1]);
+            }
         } else if (cmdMeta.kind === "querytarget" && typeof body.details === "string") {
             try {
                 const arr = JSON.parse(body.details);
@@ -222,12 +236,14 @@ function handleMcMessage(msgText, client) {
                 arr.forEach((info, idx) => {
                     const name = latestVictimNames[idx];
                     if (name && info?.position) {
+                        const prev = mcPositions.get(name);
                         mcPositions.set(name, {
                             name,
                             x: info.position.x,
                             y: info.position.y,
                             z: info.position.z,
                             yaw: typeof info.yRot === "number" ? info.yRot : 0,
+                            wallMask: prev?.wallMask || 0,
                             updatedAt: now
                         });
                     }
@@ -295,6 +311,26 @@ setInterval(() => {
         if (st.encrypted) sendMcCmd(client, "testfor @a", "testfor");
     }
 }, 500);
+
+// 1000msごとに壁越しビットマスク(lpk_wall)を分散取得（1人あたり100msズラして負荷ゼロ）
+setInterval(() => {
+    if (latestVictimNames.length <= 1) return;
+    for (const [client, st] of mcClients) {
+        if (!st.encrypted) continue;
+        latestVictimNames.forEach((name, idx) => {
+            setTimeout(() => {
+                if (!mcClients.has(client)) return;
+                const safe = name.includes(" ") ? `"${name}"` : name;
+                const reqId = crypto.randomUUID();
+                mcCmdMap.set(reqId, { kind: "wall", name, sentAt: Date.now() });
+                client.send(JSON.stringify({
+                    header: { version: 1, requestId: reqId, messagePurpose: "commandRequest" },
+                    body: { version: 1, commandLine: `scoreboard players list ${safe}` }
+                }));
+            }, idx * 100);
+        });
+    }
+}, 1000);
 
 // 外部公開サーバー(Render等)への転送設定があれば250msごとにPOST送信
 let relayLoggedOk = false;
@@ -372,6 +408,17 @@ webServer.on("upgrade", (req, socket) => {
                         other.client.send(JSON.stringify({ type: "peer-joined", id: peerId, mcName }));
                     }
                 }
+            } else if (msg.type === "update-settings") {
+                if (String(msg.pin || "") !== HOST_PIN) {
+                    client.send(JSON.stringify({ type: "settings-err", message: "ホストPINが違います！" }));
+                    return;
+                }
+                const s = msg.settings || {};
+                if (typeof s.showCoords === "boolean") roomSettings.showCoords = s.showCoords;
+                if (typeof s.showDist === "boolean") roomSettings.showDist = s.showDist;
+                if (typeof s.showWall === "boolean") roomSettings.showWall = s.showWall;
+                if (typeof s.maxDist === "number") roomSettings.maxDist = Math.max(6, Math.min(50, Math.round(s.maxDist)));
+                client.send(JSON.stringify({ type: "settings-ok" }));
             } else if (msg.to && voicePeers.has(msg.to)) {
                 voicePeers.get(msg.to).client.send(JSON.stringify({ ...msg, from: peerId }));
             }
@@ -402,6 +449,7 @@ setInterval(() => {
     const snapshot = JSON.stringify({
         type: "state",
         mcConnected,
+        settings: roomSettings,
         players: [...mcPositions.values()],
         peers: [...voicePeers.values()].filter(x => x.mcName).map(x => ({ id: x.id, mcName: x.mcName }))
     });

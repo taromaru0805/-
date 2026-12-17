@@ -76,9 +76,25 @@
       <button id="muteBtn" class="btn-ghost" style="display:none;">マイク: ON</button>
     </div>
 
-    <div class="row">
-      <span class="muted-txt">声が届く最大距離: <strong id="distVal">20</strong> m</span>
-      <input id="distRange" type="range" min="6" max="50" value="20" style="flex:1;">
+    <div class="row" style="justify-content:space-between;">
+      <span class="muted-txt">声が届く最大距離: <strong id="distVal">20</strong> m <span id="privacyBadge" class="muted-txt"></span></span>
+      <button id="hostCfgBtn" class="btn-ghost" style="padding:6px 12px;font-size:12px;">⚙ ホスト設定</button>
+    </div>
+
+    <div id="hostPanel" style="display:none; margin-top:12px; padding:12px; border-radius:10px; background:#10131d; border:1px solid #334155;">
+      <div style="font-size:13px; font-weight:bold; color:#fbbf24; margin-bottom:8px;">⚙ ホスト専用設定（全員に反映）</div>
+      <div class="row" style="margin-top:4px;">
+        <input id="pinInput" type="password" placeholder="ホストPIN (初期: 0404)" style="max-width:170px; padding:6px 10px; font-size:13px;">
+        <label style="font-size:13px;"><input id="chkCoords" type="checkbox" checked> 座標を表示</label>
+        <label style="font-size:13px;"><input id="chkDist" type="checkbox" checked> 距離・音量を表示</label>
+        <label style="font-size:13px;"><input id="chkWall" type="checkbox" checked> 壁越し表示</label>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <span class="muted-txt">最大距離: <strong id="hostDistVal">20</strong> m</span>
+        <input id="distRange" type="range" min="6" max="50" value="20" style="flex:1;">
+        <button id="applyCfgBtn" class="btn-primary" style="padding:6px 14px;font-size:13px;">適用</button>
+      </div>
+      <div id="cfgMsg" class="muted-txt" style="margin-top:6px;"></div>
     </div>
 
     <div id="onlineWrap" style="margin-top:10px; display:none;">
@@ -109,11 +125,32 @@ let micMuted = false;
 let localStream = null;
 let audioCtx = null;
 let maxDist = 20;
+let roomSettings = { showCoords: true, showDist: true, showWall: true, maxDist: 20 };
 
 const pcs = new Map();      // peerId -> RTCPeerConnection
-const peerAudio = new Map(); // peerId -> { gain, panner, audioEl, mcName }
+const peerAudio = new Map(); // peerId -> { filter, gain, panner, audioEl, mcName }
+const userVolumes = new Map(); // mcName -> 0..300 (%)
+const peerRows = new Map(); // peerId -> { root, metaEl, barEl, badgeEl, wallEl }
 let latestPlayers = [];
 let latestPeers = [];
+
+function getUserVol(name) {
+    if (userVolumes.has(name)) return userVolumes.get(name);
+    try {
+        const saved = localStorage.getItem("lpk_vol_" + name);
+        if (saved !== null) {
+            const v = Math.max(0, Math.min(300, Number(saved)));
+            userVolumes.set(name, v);
+            return v;
+        }
+    } catch (_) {}
+    return 100;
+}
+function setUserVol(name, val) {
+    const v = Math.max(0, Math.min(300, Number(val)));
+    userVolumes.set(name, v);
+    try { localStorage.setItem("lpk_vol_" + name, String(v)); } catch (_) {}
+}
 
 const mcBadge = document.getElementById("mcBadge");
 const nameInput = document.getElementById("nameInput");
@@ -121,15 +158,38 @@ const joinBtn = document.getElementById("joinBtn");
 const muteBtn = document.getElementById("muteBtn");
 const distRange = document.getElementById("distRange");
 const distVal = document.getElementById("distVal");
+const hostDistVal = document.getElementById("hostDistVal");
+const hostCfgBtn = document.getElementById("hostCfgBtn");
+const hostPanel = document.getElementById("hostPanel");
+const pinInput = document.getElementById("pinInput");
+const chkCoords = document.getElementById("chkCoords");
+const chkDist = document.getElementById("chkDist");
+const chkWall = document.getElementById("chkWall");
+const applyCfgBtn = document.getElementById("applyCfgBtn");
+const cfgMsg = document.getElementById("cfgMsg");
+const privacyBadge = document.getElementById("privacyBadge");
 const onlineWrap = document.getElementById("onlineWrap");
 const onlineChips = document.getElementById("onlineChips");
 const myPosText = document.getElementById("myPosText");
 const peerList = document.getElementById("peerList");
 
+hostCfgBtn.onclick = () => {
+    hostPanel.style.display = hostPanel.style.display === "none" ? "block" : "none";
+};
 distRange.oninput = () => {
-    maxDist = Number(distRange.value);
-    distVal.textContent = maxDist;
-    updateAudioVolumes();
+    hostDistVal.textContent = distRange.value;
+};
+applyCfgBtn.onclick = () => {
+    ws.send(JSON.stringify({
+        type: "update-settings",
+        pin: pinInput.value.trim(),
+        settings: {
+            showCoords: chkCoords.checked,
+            showDist: chkDist.checked,
+            showWall: chkWall.checked,
+            maxDist: Number(distRange.value)
+        }
+    }));
 };
 
 muteBtn.onclick = () => {
@@ -183,11 +243,15 @@ function createPeerConn(peerId, mcName, initiator) {
         audioEl.play().catch(() => {});
 
         const src = audioCtx.createMediaStreamSource(stream);
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = "lowpass";
+        filter.frequency.value = 20000;
+        filter.Q.value = 0.7;
         const gain = audioCtx.createGain();
         const panner = audioCtx.createStereoPanner();
         gain.gain.value = 0;
-        src.connect(gain).connect(panner).connect(audioCtx.destination);
-        peerAudio.set(peerId, { gain, panner, audioEl, mcName });
+        src.connect(filter).connect(gain).connect(panner).connect(audioCtx.destination);
+        peerAudio.set(peerId, { filter, gain, panner, audioEl, mcName });
         updateAudioVolumes();
     };
     if (initiator) {
@@ -223,9 +287,24 @@ ws.onmessage = async (ev) => {
     } else if (msg.type === "ice") {
         const pc = pcs.get(msg.from);
         if (pc && msg.candidate) await pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+    } else if (msg.type === "settings-err") {
+        cfgMsg.textContent = "❌ " + (msg.message || "エラー");
+        cfgMsg.style.color = "#f87171";
+    } else if (msg.type === "settings-ok") {
+        cfgMsg.textContent = "✅ 全員に反映しました！";
+        cfgMsg.style.color = "#4ade80";
     } else if (msg.type === "state") {
         mcBadge.textContent = msg.mcConnected ? "マイクラ接続中" : "マイクラ未接続";
         mcBadge.className = msg.mcConnected ? "badge on" : "badge";
+        if (msg.settings) {
+            roomSettings = msg.settings;
+            maxDist = roomSettings.maxDist || 20;
+            distVal.textContent = maxDist;
+            const hid = [];
+            if (!roomSettings.showCoords) hid.push("座標非表示");
+            if (!roomSettings.showDist) hid.push("距離非表示");
+            privacyBadge.textContent = hid.length ? `(${hid.join("・")})` : "";
+        }
         latestPlayers = msg.players || [];
         latestPeers = msg.peers || [];
 
@@ -247,18 +326,34 @@ ws.onmessage = async (ev) => {
 function updateAudioVolumes() {
     const posMap = new Map(latestPlayers.map(p => [p.name, p]));
     const me = posMap.get(myName);
-    myPosText.textContent = me ? `自分の座標: X:${me.x.toFixed(1)} Y:${me.y.toFixed(1)} Z:${me.z.toFixed(1)}` : "自分の座標: 未取得";
+    if (!roomSettings.showCoords) {
+        myPosText.textContent = "自分の座標: 🔒 非表示";
+    } else {
+        myPosText.textContent = me ? `自分の座標: X:${me.x.toFixed(1)} Y:${me.y.toFixed(1)} Z:${me.z.toFixed(1)}` : "自分の座標: 未取得";
+    }
 
     const others = latestPeers.filter(p => p.id !== myId);
     if (others.length === 0) {
+        peerRows.clear();
         peerList.innerHTML = `<div class="muted-txt">他の通話参加者を待っています…</div>`;
         return;
     }
 
-    peerList.innerHTML = "";
+    const activeIds = new Set(others.map(p => p.id));
+    for (const [id, row] of peerRows) {
+        if (!activeIds.has(id)) {
+            row.root.remove();
+            peerRows.delete(id);
+        }
+    }
+    if (peerRows.size === 0) peerList.innerHTML = "";
+
+    const sortedNames = latestPlayers.map(p => p.name).sort((a, b) => a.localeCompare(b));
+    const mySortIdx = sortedNames.indexOf(myName);
+
     for (const pr of others) {
         const targetPos = posMap.get(pr.mcName);
-        let vol = 0, pan = 0, distStr = "座標なし";
+        let vol = 0, pan = 0, distStr = "座標なし", behindWall = false;
         if (me && targetPos) {
             const dx = targetPos.x - me.x, dy = targetPos.y - me.y, dz = targetPos.z - me.z;
             const d = Math.hypot(dx, dy, dz);
@@ -267,6 +362,12 @@ function updateAudioVolumes() {
             else if (d < maxDist) vol = Math.max(0, 1 - (d - 3) / (maxDist - 3));
             else vol = 0;
 
+            const targetSortIdx = sortedNames.indexOf(pr.mcName);
+            if (mySortIdx >= 0 && targetSortIdx >= 0 && typeof me.wallMask === "number") {
+                behindWall = (me.wallMask & (1 << targetSortIdx)) !== 0;
+            }
+            if (behindWall) vol *= 0.55; // 壁越しは音量が少し下がる
+
             // 左右の立体音響パン (-1 左 〜 +1 右)
             const yawRad = (me.yaw || 0) * Math.PI / 180;
             const rightX = -Math.cos(yawRad), rightZ = -Math.sin(yawRad);
@@ -274,26 +375,62 @@ function updateAudioVolumes() {
             pan = Math.max(-1, Math.min(1, (dx * rightX + dz * rightZ) / horiz));
         }
 
+        const userPct = getUserVol(pr.mcName);
+        const finalVol = vol * (userPct / 100);
+
         const aud = peerAudio.get(pr.id);
         const pc = pcs.get(pr.id);
         const connState = pc ? pc.connectionState : "new";
         if (aud && audioCtx) {
-            aud.gain.gain.setTargetAtTime(vol, audioCtx.currentTime, 0.05);
+            const targetFreq = behindWall ? 550 : 20000;
+            if (aud.filter) aud.filter.frequency.setTargetAtTime(targetFreq, audioCtx.currentTime, 0.08);
+            aud.gain.gain.setTargetAtTime(finalVol, audioCtx.currentTime, 0.05);
             aud.panner.pan.setTargetAtTime(pan, audioCtx.currentTime, 0.05);
         }
 
-        const div = document.createElement("div");
-        div.className = "peer-item";
+        let row = peerRows.get(pr.id);
+        if (!row) {
+            const div = document.createElement("div");
+            div.className = "peer-item";
+            div.style.flexWrap = "wrap";
+            div.innerHTML = `
+              <div style="flex:1; min-width:160px;">
+                <strong></strong> <span class="conn-badge muted-txt" style="font-size:11px;"></span><span class="wall-badge" style="color:#fbbf24;font-size:11px;"></span>
+                <div class="meta-txt muted-txt"></div>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px;">
+                <span class="muted-txt" style="font-size:11px; min-width:62px;">個別:<strong class="uvol-lbl">${userPct}%</strong></span>
+                <input class="uvol-rng" type="range" min="0" max="300" step="5" value="${userPct}" style="width:90px;">
+                <div class="bar-wrap"><div class="bar-fill"></div></div>
+              </div>
+            `;
+            div.querySelector("strong").textContent = pr.mcName;
+            const rng = div.querySelector(".uvol-rng");
+            const lbl = div.querySelector(".uvol-lbl");
+            rng.oninput = () => {
+                setUserVol(pr.mcName, rng.value);
+                lbl.textContent = `${rng.value}%`;
+                updateAudioVolumes();
+            };
+            peerList.appendChild(div);
+            row = {
+                root: div,
+                connEl: div.querySelector(".conn-badge"),
+                wallEl: div.querySelector(".wall-badge"),
+                metaEl: div.querySelector(".meta-txt"),
+                barEl: div.querySelector(".bar-fill"),
+                barWrap: div.querySelector(".bar-wrap")
+            };
+            peerRows.set(pr.id, row);
+        }
+
         const pct = Math.round(vol * 100);
-        const connLabel = connState === "connected" ? "§接続OK" : `(${connState})`;
-        div.innerHTML = `
-          <div>
-            <strong>${pr.mcName}</strong> <span class="muted-txt" style="font-size:11px;">${connState === "connected" ? "🟢通話OK" : "🟡" + connState}</span>
-            <div class="muted-txt">距離: ${distStr} / 音量: ${pct}%</div>
-          </div>
-          <div class="bar-wrap"><div class="bar-fill" style="width:${pct}%; background:${pct > 0 ? '#4ade80' : '#475569'};"></div></div>
-        `;
-        peerList.appendChild(div);
+        row.connEl.textContent = connState === "connected" ? "🟢通話OK" : `🟡${connState}`;
+        row.wallEl.textContent = (behindWall && roomSettings.showWall) ? " 🧱壁越し" : "";
+        row.metaEl.textContent = roomSettings.showDist ? `距離: ${distStr} / 音量: ${pct}%` : "距離・音量: 🔒 非表示";
+        row.barWrap.style.display = roomSettings.showDist ? "block" : "none";
+        row.barEl.style.width = `${pct}%`;
+        row.barEl.style.background = (pct > 0 && userPct > 0) ? "#4ade80" : "#475569";
     }
 }
 </script>
