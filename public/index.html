@@ -238,7 +238,7 @@ function createPeerConn(peerId, mcName, initiator) {
         if (!stream || !audioCtx) return;
         const audioEl = new Audio();
         audioEl.srcObject = stream;
-        audioEl.muted = false;
+        audioEl.muted = true;
         audioEl.volume = 0; // ChromeでAudioContext側のGainNodeを確実に鳴らすための設定
         audioEl.play().catch(() => {});
 
