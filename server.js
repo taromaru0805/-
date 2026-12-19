@@ -225,9 +225,26 @@ function handleMcMessage(msgText, client) {
             latestVictimNames = body.victim;
             sendMcCmd(client, "querytarget @a", "querytarget");
         } else if (cmdMeta.kind === "wall" && typeof body.statusMessage === "string") {
-            const m = body.statusMessage.match(/lpk_wall:\s*(-?\d+)/);
-            if (m && mcPositions.has(cmdMeta.name)) {
-                mcPositions.get(cmdMeta.name).wallMask = Number(m[1]);
+            const txt = body.statusMessage;
+            const grab = (obj) => {
+                const mm = txt.match(new RegExp(`${obj}:\\s*(-?\\d+)`));
+                return mm ? Number(mm[1]) : null;
+            };
+            const sx = grab("lpk_x"), sy = grab("lpk_y"), sz = grab("lpk_z"), syaw = grab("lpk_yaw"), swall = grab("lpk_wall");
+            const prev = mcPositions.get(cmdMeta.name);
+            const now = Date.now();
+            if (sx !== null && sy !== null && sz !== null) {
+                mcPositions.set(cmdMeta.name, {
+                    name: cmdMeta.name,
+                    x: (prev && now - prev.updatedAt < 1200) ? prev.x : sx / 10,
+                    y: (prev && now - prev.updatedAt < 1200) ? prev.y : sy / 10,
+                    z: (prev && now - prev.updatedAt < 1200) ? prev.z : sz / 10,
+                    yaw: (prev && now - prev.updatedAt < 1200) ? prev.yaw : (syaw ?? 0),
+                    wallMask: swall !== null ? swall : (prev?.wallMask || 0),
+                    updatedAt: now
+                });
+            } else if (swall !== null && prev) {
+                prev.wallMask = swall;
             }
         } else if (cmdMeta.kind === "querytarget" && typeof body.details === "string") {
             try {
@@ -305,7 +322,7 @@ mcServer.on("upgrade", (req, socket) => {
 setInterval(() => {
     const now = Date.now();
     for (const [k, v] of mcCmdMap) {
-        if (now - v.sentAt > 3000) mcCmdMap.delete(k);
+        if (now - v.sentAt > 8000) mcCmdMap.delete(k);
     }
     for (const [client, st] of mcClients) {
         if (st.encrypted) sendMcCmd(client, "testfor @a", "testfor");

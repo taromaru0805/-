@@ -78,7 +78,15 @@
 
     <div class="row" style="justify-content:space-between;">
       <span class="muted-txt">声が届く最大距離: <strong id="distVal">20</strong> m <span id="privacyBadge" class="muted-txt"></span></span>
-      <button id="hostCfgBtn" class="btn-ghost" style="padding:6px 12px;font-size:12px;">⚙ ホスト設定</button>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <label style="font-size:13px; cursor:pointer;"><input id="chkNoise" type="checkbox" checked> 🎙 ノイズ抑制</label>
+        <select id="noiseLevel" style="background:#0f121a;color:#e8ecf5;border:1px solid #334155;border-radius:6px;padding:3px 6px;font-size:12px;">
+          <option value="0.008">弱</option>
+          <option value="0.018" selected>中</option>
+          <option value="0.032">強</option>
+        </select>
+        <button id="hostCfgBtn" class="btn-ghost" style="padding:6px 12px;font-size:12px;">⚙ ホスト設定</button>
+      </div>
     </div>
 
     <div id="hostPanel" style="display:none; margin-top:12px; padding:12px; border-radius:10px; background:#10131d; border:1px solid #334155;">
@@ -116,14 +124,21 @@
 
 <script>
 const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-const ws = new WebSocket(`${wsProto}//${location.host}`);
+let ws = null;
+let wsReconnectTimer = null;
 
 let myId = null;
 let myName = "";
 let joined = false;
 let micMuted = false;
 let localStream = null;
+let sendStream = null;
 let audioCtx = null;
+let micHpFilter = null;
+let micLpFilter = null;
+let micGateGain = null;
+let micAnalyser = null;
+let micLastVoiceAt = 0;
 let maxDist = 20;
 let roomSettings = { showCoords: true, showDist: true, showWall: true, maxDist: 20 };
 
@@ -192,12 +207,73 @@ applyCfgBtn.onclick = () => {
     }));
 };
 
+const chkNoise = document.getElementById("chkNoise");
+const noiseLevel = document.getElementById("noiseLevel");
+
+function applyMicFilterMode() {
+    const on = chkNoise.checked;
+    if (micHpFilter) micHpFilter.frequency.value = on ? 105 : 10;
+    if (micLpFilter) micLpFilter.frequency.value = on ? 6800 : 20000;
+    if (!on && micGateGain && audioCtx) {
+        micGateGain.gain.setTargetAtTime(1, audioCtx.currentTime, 0.02);
+    }
+}
+chkNoise.onchange = applyMicFilterMode;
+noiseLevel.onchange = applyMicFilterMode;
+
 muteBtn.onclick = () => {
     micMuted = !micMuted;
     if (localStream) localStream.getAudioTracks().forEach(t => t.enabled = !micMuted);
+    if (sendStream) sendStream.getAudioTracks().forEach(t => t.enabled = !micMuted);
     muteBtn.textContent = micMuted ? "マイク: OFF (ミュート)" : "マイク: ON";
     muteBtn.className = micMuted ? "btn-danger" : "btn-ghost";
 };
+
+function setupNoiseProcessing(stream) {
+    try {
+        const src = audioCtx.createMediaStreamSource(stream);
+        micHpFilter = audioCtx.createBiquadFilter();
+        micHpFilter.type = "highpass";
+        micHpFilter.frequency.value = chkNoise.checked ? 105 : 10;
+
+        micLpFilter = audioCtx.createBiquadFilter();
+        micLpFilter.type = "lowpass";
+        micLpFilter.frequency.value = chkNoise.checked ? 6800 : 20000;
+
+        micAnalyser = audioCtx.createAnalyser();
+        micAnalyser.fftSize = 512;
+
+        micGateGain = audioCtx.createGain();
+        micGateGain.gain.value = 1;
+
+        const dest = audioCtx.createMediaStreamDestination();
+        src.connect(micHpFilter).connect(micLpFilter).connect(micAnalyser);
+        micAnalyser.connect(micGateGain).connect(dest);
+
+        const timeData = new Float32Array(micAnalyser.fftSize);
+        setInterval(() => {
+            if (!audioCtx || !micAnalyser || !micGateGain) return;
+            if (!chkNoise.checked) return;
+            if (micMuted) {
+                micGateGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.01);
+                return;
+            }
+            micAnalyser.getFloatTimeDomainData(timeData);
+            let sum = 0;
+            for (let i = 0; i < timeData.length; i++) sum += timeData[i] * timeData[i];
+            const rms = Math.sqrt(sum / timeData.length);
+            const thresh = Number(noiseLevel.value || 0.018);
+            const nowMs = performance.now();
+            if (rms >= thresh) micLastVoiceAt = nowMs;
+            const open = (nowMs - micLastVoiceAt) < 260;
+            micGateGain.gain.setTargetAtTime(open ? 1 : 0, audioCtx.currentTime, open ? 0.015 : 0.06);
+        }, 30);
+
+        return dest.stream;
+    } catch (_) {
+        return stream;
+    }
+}
 
 joinBtn.onclick = async () => {
     if (joined) return;
@@ -205,9 +281,17 @@ joinBtn.onclick = async () => {
     if (!n) { alert("マイクラのプレイヤー名を入力してください！"); return; }
     myName = n;
     try {
-        localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        localStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true
+            },
+            video: false
+        });
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         if (audioCtx.state === "suspended") await audioCtx.resume();
+        sendStream = setupNoiseProcessing(localStream);
     } catch (e) {
         alert("マイクの使用を許可してください: " + e.message);
         return;
@@ -216,7 +300,9 @@ joinBtn.onclick = async () => {
     nameInput.disabled = true;
     joinBtn.style.display = "none";
     muteBtn.style.display = "inline-block";
-    ws.send(JSON.stringify({ type: "join", mcName: myName }));
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "join", mcName: myName }));
+    }
 };
 
 function createPeerConn(peerId, mcName, initiator) {
@@ -224,8 +310,9 @@ function createPeerConn(peerId, mcName, initiator) {
     const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
     pcs.set(peerId, pc);
 
-    if (localStream) {
-        localStream.getTracks().forEach(tr => pc.addTrack(tr, localStream));
+    const txStream = sendStream || localStream;
+    if (txStream) {
+        txStream.getTracks().forEach(tr => pc.addTrack(tr, txStream));
     }
     pc.onicecandidate = (ev) => {
         if (ev.candidate) ws.send(JSON.stringify({ type: "ice", to: peerId, candidate: ev.candidate }));
@@ -236,10 +323,14 @@ function createPeerConn(peerId, mcName, initiator) {
     pc.ontrack = (ev) => {
         const stream = ev.streams[0];
         if (!stream || !audioCtx) return;
+        const old = peerAudio.get(peerId);
+        if (old && old.audioEl) {
+            try { old.audioEl.pause(); old.audioEl.srcObject = null; } catch (_) {}
+        }
         const audioEl = new Audio();
         audioEl.srcObject = stream;
-        audioEl.muted = true;
-        audioEl.volume = 0; // ChromeでAudioContext側のGainNodeを確実に鳴らすための設定
+        audioEl.muted = true; // iOS/Safari等でvolume=0が無視され素通しになるのを防ぐ（音は下のGainNodeから鳴らす）
+        audioEl.volume = 0;
         audioEl.play().catch(() => {});
 
         const src = audioCtx.createMediaStreamSource(stream);
@@ -262,7 +353,40 @@ function createPeerConn(peerId, mcName, initiator) {
     return pc;
 }
 
-ws.onmessage = async (ev) => {
+function cleanupAllPeers() {
+    for (const [id, pc] of pcs) {
+        try { pc.close(); } catch (_) {}
+    }
+    pcs.clear();
+    for (const [id, aud] of peerAudio) {
+        if (aud && aud.audioEl) {
+            try { aud.audioEl.pause(); aud.audioEl.srcObject = null; } catch (_) {}
+        }
+    }
+    peerAudio.clear();
+}
+
+function connectWs() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    ws = new WebSocket(`${wsProto}//${location.host}`);
+
+    ws.onopen = () => {
+        if (joined && myName) {
+            ws.send(JSON.stringify({ type: "join", mcName: myName }));
+        }
+    };
+
+    ws.onclose = () => {
+        cleanupAllPeers();
+        if (!wsReconnectTimer) {
+            wsReconnectTimer = setTimeout(() => {
+                wsReconnectTimer = null;
+                connectWs();
+            }, 2000);
+        }
+    };
+
+    ws.onmessage = async (ev) => {
     const msg = JSON.parse(ev.data);
     if (msg.type === "welcome") {
         myId = msg.id;
@@ -270,6 +394,10 @@ ws.onmessage = async (ev) => {
     } else if (msg.type === "peer-joined") {
         if (joined) createPeerConn(msg.id, msg.mcName, false);
     } else if (msg.type === "peer-left") {
+        const old = peerAudio.get(msg.id);
+        if (old && old.audioEl) {
+            try { old.audioEl.pause(); old.audioEl.srcObject = null; } catch (_) {}
+        }
         const pc = pcs.get(msg.id);
         if (pc) pc.close();
         pcs.delete(msg.id);
@@ -321,7 +449,19 @@ ws.onmessage = async (ev) => {
         }
         updateAudioVolumes();
     }
-};
+    };
+}
+
+connectWs();
+
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+        if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+            connectWs();
+        }
+    }
+});
 
 function updateAudioVolumes() {
     const posMap = new Map(latestPlayers.map(p => [p.name, p]));
@@ -382,6 +522,7 @@ function updateAudioVolumes() {
         const pc = pcs.get(pr.id);
         const connState = pc ? pc.connectionState : "new";
         if (aud && audioCtx) {
+            if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
             const targetFreq = behindWall ? 550 : 20000;
             if (aud.filter) aud.filter.frequency.setTargetAtTime(targetFreq, audioCtx.currentTime, 0.08);
             aud.gain.gain.setTargetAtTime(finalVol, audioCtx.currentTime, 0.05);
