@@ -18,7 +18,9 @@ const roomSettings = {
     showCoords: true,
     showDist: true,
     showWall: true,
-    maxDist: 20
+    maxDist: 20,
+    modeIsolation: true,
+    specHearAlive: true
 };
 
 // ============================================================
@@ -230,7 +232,7 @@ function handleMcMessage(msgText, client) {
                 const mm = txt.match(new RegExp(`${obj}:\\s*(-?\\d+)`));
                 return mm ? Number(mm[1]) : null;
             };
-            const sx = grab("lpk_x"), sy = grab("lpk_y"), sz = grab("lpk_z"), syaw = grab("lpk_yaw"), swall = grab("lpk_wall");
+            const sx = grab("lpk_x"), sy = grab("lpk_y"), sz = grab("lpk_z"), syaw = grab("lpk_yaw"), swall = grab("lpk_wall"), smode = grab("lpk_mode");
             const prev = mcPositions.get(cmdMeta.name);
             const now = Date.now();
             if (sx !== null && sy !== null && sz !== null) {
@@ -241,10 +243,12 @@ function handleMcMessage(msgText, client) {
                     z: (prev && now - prev.updatedAt < 1200) ? prev.z : sz / 10,
                     yaw: (prev && now - prev.updatedAt < 1200) ? prev.yaw : (syaw ?? 0),
                     wallMask: swall !== null ? swall : (prev?.wallMask || 0),
+                    gameMode: smode !== null ? smode : (prev?.gameMode ?? 0),
                     updatedAt: now
                 });
-            } else if (swall !== null && prev) {
-                prev.wallMask = swall;
+            } else if (prev) {
+                if (swall !== null) prev.wallMask = swall;
+                if (smode !== null) prev.gameMode = smode;
             }
         } else if (cmdMeta.kind === "querytarget" && typeof body.details === "string") {
             try {
@@ -261,6 +265,7 @@ function handleMcMessage(msgText, client) {
                             z: info.position.z,
                             yaw: typeof info.yRot === "number" ? info.yRot : 0,
                             wallMask: prev?.wallMask || 0,
+                            gameMode: prev?.gameMode ?? 0,
                             updatedAt: now
                         });
                     }
@@ -329,9 +334,9 @@ setInterval(() => {
     }
 }, 500);
 
-// 1000msごとに壁越しビットマスク(lpk_wall)を分散取得（1人あたり100msズラして負荷ゼロ）
+// 1000msごとに壁越しビットマスク(lpk_wall)＆ゲームモード(lpk_mode)を分散取得
 setInterval(() => {
-    if (latestVictimNames.length <= 1) return;
+    if (latestVictimNames.length === 0) return;
     for (const [client, st] of mcClients) {
         if (!st.encrypted) continue;
         latestVictimNames.forEach((name, idx) => {
@@ -435,6 +440,8 @@ webServer.on("upgrade", (req, socket) => {
                 if (typeof s.showDist === "boolean") roomSettings.showDist = s.showDist;
                 if (typeof s.showWall === "boolean") roomSettings.showWall = s.showWall;
                 if (typeof s.maxDist === "number") roomSettings.maxDist = Math.max(6, Math.min(50, Math.round(s.maxDist)));
+                if (typeof s.modeIsolation === "boolean") roomSettings.modeIsolation = s.modeIsolation;
+                if (typeof s.specHearAlive === "boolean") roomSettings.specHearAlive = s.specHearAlive;
                 client.send(JSON.stringify({ type: "settings-ok" }));
             } else if (msg.to && voicePeers.has(msg.to)) {
                 voicePeers.get(msg.to).client.send(JSON.stringify({ ...msg, from: peerId }));
