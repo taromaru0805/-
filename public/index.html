@@ -471,9 +471,38 @@ muteBtn.onclick = () => {
     if (micMuted) myAvatar.classList.remove("speaking");
 };
 
+const isAppleWebKit = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1) ||
+    (/^((?!chrome|android).)*safari/i.test(navigator.userAgent));
+
 function setupNoiseProcessing(stream) {
     try {
         const src = audioCtx.createMediaStreamSource(stream);
+        micAnalyser = audioCtx.createAnalyser();
+        micAnalyser.fftSize = 512;
+
+        // iOS / Safari は createMediaStreamDestination() をWebRTCへ渡すと無音になるため、
+        // 生のマイクストリーム(OS標準ノイズ抑制あり)をそのまま送信し、Analyserで発話リングのみ動かす
+        if (isAppleWebKit) {
+            src.connect(micAnalyser);
+            const timeData = new Float32Array(micAnalyser.fftSize);
+            setInterval(() => {
+                if (!audioCtx || !micAnalyser) return;
+                if (micMuted) {
+                    myAvatar.classList.remove("speaking");
+                    return;
+                }
+                micAnalyser.getFloatTimeDomainData(timeData);
+                let sum = 0;
+                for (let i = 0; i < timeData.length; i++) sum += timeData[i] * timeData[i];
+                const rms = Math.sqrt(sum / timeData.length);
+                const nowMs = performance.now();
+                if (rms >= 0.015) micLastVoiceAt = nowMs;
+                myAvatar.classList.toggle("speaking", (nowMs - micLastVoiceAt) < 260);
+            }, 60);
+            return stream;
+        }
+
         micHpFilter = audioCtx.createBiquadFilter();
         micHpFilter.type = "highpass";
         micHpFilter.frequency.value = chkNoise.checked ? 105 : 10;
@@ -481,9 +510,6 @@ function setupNoiseProcessing(stream) {
         micLpFilter = audioCtx.createBiquadFilter();
         micLpFilter.type = "lowpass";
         micLpFilter.frequency.value = chkNoise.checked ? 6800 : 20000;
-
-        micAnalyser = audioCtx.createAnalyser();
-        micAnalyser.fftSize = 512;
 
         micGateGain = audioCtx.createGain();
         micGateGain.gain.value = 1;
@@ -544,12 +570,15 @@ joinBtn.onclick = async () => {
     if (!n) { alert("マイクラのプレイヤー名を入力してください！"); return; }
     myName = n;
     try {
+        // iOS/Safariではタップ直後にAudioContextを作成・起動しておかないとブロックされるため先に実行
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+
         localStream = await navigator.mediaDevices.getUserMedia({
             audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
             video: false
         });
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        if (audioCtx.state === "suspended") await audioCtx.resume();
+        if (audioCtx.state === "suspended") await audioCtx.resume().catch(() => {});
         sendStream = setupNoiseProcessing(localStream);
     } catch (e) {
         alert("マイクの使用を許可してください: " + e.message);
