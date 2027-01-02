@@ -428,6 +428,18 @@ const webServer = http.createServer((req, res) => {
     res.writeHead(404); res.end("Not Found");
 });
 
+function removeVoicePeer(targetId, closeClient = false) {
+    const old = voicePeers.get(targetId);
+    if (!old) return;
+    voicePeers.delete(targetId);
+    if (closeClient) {
+        try { old.client.close(); } catch (_) {}
+    }
+    for (const other of voicePeers.values()) {
+        other.client.send(JSON.stringify({ type: "peer-left", id: targetId }));
+    }
+}
+
 webServer.on("upgrade", (req, socket) => {
     const peerId = crypto.randomUUID().slice(0, 8);
     const client = upgradeToWebSocket(
@@ -436,9 +448,21 @@ webServer.on("upgrade", (req, socket) => {
         (txt) => {
             let msg;
             try { msg = JSON.parse(txt); } catch (_) { return; }
+            const curPeer = voicePeers.get(peerId);
+            if (curPeer) curPeer.lastSeen = Date.now();
+            if (msg.type === "hb") return;
             if (msg.type === "join") {
                 const mcName = String(msg.mcName || "").trim();
-                voicePeers.set(peerId, { id: peerId, mcName, client });
+                // 同じプレイヤー名の古いゾンビ接続があれば即座に追い出して分身を防止
+                if (mcName) {
+                    const lower = mcName.toLowerCase();
+                    for (const [oldId, oldPeer] of [...voicePeers.entries()]) {
+                        if (oldId !== peerId && oldPeer.mcName && oldPeer.mcName.toLowerCase() === lower) {
+                            removeVoicePeer(oldId, true);
+                        }
+                    }
+                }
+                voicePeers.set(peerId, { id: peerId, mcName, client, lastSeen: Date.now() });
                 client.send(JSON.stringify({ type: "welcome", id: peerId, peers: [...voicePeers.values()].filter(x => x.id !== peerId && x.mcName).map(x => ({ id: x.id, mcName: x.mcName })) }));
                 for (const other of voicePeers.values()) {
                     if (other.id !== peerId) {
@@ -463,23 +487,23 @@ webServer.on("upgrade", (req, socket) => {
             }
         },
         () => {
-            if (voicePeers.has(peerId)) {
-                voicePeers.delete(peerId);
-                for (const other of voicePeers.values()) {
-                    other.client.send(JSON.stringify({ type: "peer-left", id: peerId }));
-                }
-            }
+            removeVoicePeer(peerId, false);
         }
     );
     if (client && !voicePeers.has(peerId)) {
         // join前でもオンラインプレイヤーリストを送るため仮登録
-        voicePeers.set(peerId, { id: peerId, mcName: "", client });
+        voicePeers.set(peerId, { id: peerId, mcName: "", client, lastSeen: Date.now() });
     }
 });
 
-// 250msごとに全ブラウザへ最新座標・通話状況を一斉配信
+// 250msごとに全ブラウザへ最新座標・通話状況を一斉配信（ゾンビ接続も自動掃除）
 setInterval(() => {
     const now = Date.now();
+    for (const [pid, peer] of [...voicePeers.entries()]) {
+        if (peer.lastSeen && now - peer.lastSeen > 25000) {
+            removeVoicePeer(pid, true);
+        }
+    }
     for (const [k, v] of mcPositions) {
         if (now - v.updatedAt > 600000) mcPositions.delete(k);
     }

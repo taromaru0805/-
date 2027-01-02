@@ -710,6 +710,16 @@ function connectWs() {
 
 connectWs();
 
+// 8秒ごとに生存報告(ハートビート)を送り、タブを閉じたら即座に切断する
+setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ type: "hb" })); } catch (_) {}
+    }
+}, 8000);
+window.addEventListener("beforeunload", () => {
+    try { if (ws) ws.close(); } catch (_) {}
+});
+
 document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
         if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
