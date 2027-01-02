@@ -232,7 +232,7 @@ function handleMcMessage(msgText, client) {
                 const mm = txt.match(new RegExp(`${obj}:\\s*(-?\\d+)`));
                 return mm ? Number(mm[1]) : null;
             };
-            const sx = grab("lpk_x"), sy = grab("lpk_y"), sz = grab("lpk_z"), syaw = grab("lpk_yaw"), swall = grab("lpk_wall"), smode = grab("lpk_mode");
+            const sx = grab("lpk_x"), sy = grab("lpk_y"), sz = grab("lpk_z"), syaw = grab("lpk_yaw"), swall = grab("lpk_wall"), smode = grab("lpk_mode"), svc = grab("lpk_vc");
             const prev = mcPositions.get(cmdMeta.name);
             const now = Date.now();
             if (sx !== null && sy !== null && sz !== null) {
@@ -244,11 +244,13 @@ function handleMcMessage(msgText, client) {
                     yaw: (prev && now - prev.updatedAt < 1200) ? prev.yaw : (syaw ?? 0),
                     wallMask: swall !== null ? swall : (prev?.wallMask || 0),
                     gameMode: smode !== null ? smode : (prev?.gameMode ?? 0),
+                    vcFlags: svc !== null ? svc : (prev?.vcFlags || 0),
                     updatedAt: now
                 });
             } else if (prev) {
                 if (swall !== null) prev.wallMask = swall;
                 if (smode !== null) prev.gameMode = smode;
+                if (svc !== null) prev.vcFlags = svc;
             }
         } else if (cmdMeta.kind === "querytarget" && typeof body.details === "string") {
             try {
@@ -266,6 +268,7 @@ function handleMcMessage(msgText, client) {
                             yaw: typeof info.yRot === "number" ? info.yRot : 0,
                             wallMask: prev?.wallMask || 0,
                             gameMode: prev?.gameMode ?? 0,
+                            vcFlags: prev?.vcFlags || 0,
                             updatedAt: now
                         });
                     }

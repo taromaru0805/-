@@ -711,15 +711,28 @@ document.addEventListener("visibilitychange", () => {
     }
 });
 
+const VC_CANT_TALK = 1;
+const VC_CANT_HEAR = 2;
+const VC_DEAD = 4;
+const VC_TALK_WITH_DEAD = 8;
+const VC_GLOBAL = 16;
+
 function updateAudioVolumes() {
     const posMap = new Map(latestPlayers.map(p => [p.name, p]));
     const me = posMap.get(myName);
     const myGm = me?.gameMode ?? 0;
+    const myVc = me?.vcFlags || 0;
+    const isMeDead = (myGm === 3) || ((myVc & VC_DEAD) !== 0);
 
     if (me) {
-        const ml = modeLabel(myGm);
-        myModeBadge.textContent = ml.txt;
-        myModeBadge.className = ml.cls;
+        const ml = isMeDead ? { txt: "霊界 (死亡)", cls: "tag spec" } : modeLabel(myGm);
+        const extra = [];
+        if (myVc & VC_CANT_TALK) extra.push("発言禁止");
+        if (myVc & VC_CANT_HEAR) extra.push("聴取禁止");
+        if (myVc & VC_TALK_WITH_DEAD) extra.push("霊界通話OK");
+        if (myVc & VC_GLOBAL) extra.push("全体通話");
+        myModeBadge.textContent = extra.length ? `${ml.txt} / ${extra.join("・")}` : ml.txt;
+        myModeBadge.className = (myVc & (VC_CANT_TALK | VC_CANT_HEAR)) ? "tag muted-mode" : ml.cls;
     }
 
     if (!roomSettings.showCoords) {
@@ -749,34 +762,53 @@ function updateAudioVolumes() {
     for (const pr of others) {
         const targetPos = posMap.get(pr.mcName);
         const targetGm = targetPos?.gameMode ?? 0;
+        const targetVc = targetPos?.vcFlags || 0;
+        const isTargetDead = (targetGm === 3) || ((targetVc & VC_DEAD) !== 0);
+        const canBridgeDead = ((myVc & VC_TALK_WITH_DEAD) !== 0) || ((targetVc & VC_TALK_WITH_DEAD) !== 0);
 
         let vol = 0, pan = 0, distStr = "--", behindWall = false;
-        let modeStatus = ""; // "", "ghost" (霊界グローバル), "blocked" (隔離)
+        let modeStatus = ""; // "", "ghost", "global", "cant_talk", "cant_hear", "blocked"
 
         if (me && targetPos) {
             const dx = targetPos.x - me.x, dy = targetPos.y - me.y, dz = targetPos.z - me.z;
             const d = Math.hypot(dx, dy, dz);
             distStr = `${d.toFixed(1)}m`;
 
-            if (roomSettings.modeIsolation) {
-                if (myGm === 3 && targetGm === 3) {
-                    // スペクテイター同士は距離・壁関係なくクリアに話せる
+            if ((targetVc & VC_CANT_TALK) !== 0) {
+                vol = 0;
+                modeStatus = "cant_talk";
+            } else if ((myVc & VC_CANT_HEAR) !== 0) {
+                vol = 0;
+                modeStatus = "cant_hear";
+            } else if (roomSettings.modeIsolation) {
+                if (isMeDead && isTargetDead) {
+                    // 霊界(スペクテイター / vc:dead)同士は距離・壁関係なくクリアに話せる
                     vol = 1;
                     pan = 0;
                     modeStatus = "ghost";
-                } else if (myGm === 2 && targetGm !== 2) {
-                    // アドベンチャーはアドベンチャー以外(スペクテイターやクリエイティブ)の声が聞こえない
-                    vol = 0;
-                    modeStatus = "blocked";
-                } else if (myGm !== 3 && targetGm === 3) {
-                    // 生存/通常プレイヤーにはスペクテイターの声が聞こえない
-                    vol = 0;
-                    modeStatus = "blocked";
-                } else if (myGm === 3 && targetGm !== 3 && !roomSettings.specHearAlive) {
-                    // 観戦者の片耳聴取がOFFなら聞こえない
+                } else if (isTargetDead && !isMeDead) {
+                    // 生存者へ死者の声: vc:talk_with_dead があれば通話OK、なければ隔離
+                    if (!canBridgeDead) {
+                        vol = 0;
+                        modeStatus = "blocked";
+                    }
+                } else if (isMeDead && !isTargetDead) {
+                    // 死者へ生存者の声: vc:talk_with_dead または観戦者聴取ONなら聞こえる
+                    if (!canBridgeDead && !roomSettings.specHearAlive) {
+                        vol = 0;
+                        modeStatus = "blocked";
+                    }
+                } else if (myGm === 2 && targetGm !== 2 && !canBridgeDead) {
+                    // アドベンチャーはアドベンチャー以外(クリエイティブ等)の声が聞こえない
                     vol = 0;
                     modeStatus = "blocked";
                 }
+            }
+
+            if (modeStatus === "" && (targetVc & VC_GLOBAL) !== 0) {
+                vol = 1;
+                pan = 0;
+                modeStatus = "global";
             }
 
             if (modeStatus === "") {
@@ -805,7 +837,7 @@ function updateAudioVolumes() {
         const connState = pc ? pc.connectionState : "new";
         if (aud && audioCtx) {
             if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
-            const targetFreq = (behindWall && modeStatus !== "ghost") ? 550 : 20000;
+            const targetFreq = (behindWall && modeStatus !== "ghost" && modeStatus !== "global") ? 550 : 20000;
             if (aud.filter) aud.filter.frequency.setTargetAtTime(targetFreq, audioCtx.currentTime, 0.08);
             aud.gain.gain.setTargetAtTime(finalVol, audioCtx.currentTime, 0.05);
             aud.panner.pan.setTargetAtTime(pan, audioCtx.currentTime, 0.05);
@@ -857,24 +889,39 @@ function updateAudioVolumes() {
         }
 
         const pct = Math.round(vol * 100);
-        const tml = modeLabel(targetGm);
+        const tml = isTargetDead ? { txt: "霊界 (死亡)", cls: "tag spec" } : modeLabel(targetGm);
         if (modeStatus === "ghost") {
             row.gmEl.textContent = "霊界通話(無制限)";
             row.gmEl.className = "tag spec";
+        } else if (modeStatus === "global") {
+            row.gmEl.textContent = "全体通話";
+            row.gmEl.className = "tag adv";
+        } else if (modeStatus === "cant_talk") {
+            row.gmEl.textContent = "発言禁止";
+            row.gmEl.className = "tag muted-mode";
+        } else if (modeStatus === "cant_hear") {
+            row.gmEl.textContent = "聴取禁止中";
+            row.gmEl.className = "tag muted-mode";
         } else if (modeStatus === "blocked") {
             row.gmEl.textContent = "モード外(聞こえない)";
             row.gmEl.className = "tag muted-mode";
         } else {
-            row.gmEl.textContent = targetGm !== 0 ? tml.txt : "";
-            row.gmEl.className = targetGm !== 0 ? tml.cls : "";
+            row.gmEl.textContent = (isTargetDead || targetGm !== 0) ? tml.txt : "";
+            row.gmEl.className = (isTargetDead || targetGm !== 0) ? tml.cls : "";
         }
 
-        row.wallEl.textContent = (behindWall && modeStatus !== "ghost" && roomSettings.showWall) ? "壁越し" : "";
-        row.wallEl.className = (behindWall && modeStatus !== "ghost" && roomSettings.showWall) ? "tag wall" : "";
+        row.wallEl.textContent = (behindWall && modeStatus !== "ghost" && modeStatus !== "global" && roomSettings.showWall) ? "壁越し" : "";
+        row.wallEl.className = (behindWall && modeStatus !== "ghost" && modeStatus !== "global" && roomSettings.showWall) ? "tag wall" : "";
 
         const connTxt = connState === "connected" ? "" : ` (${connState})`;
         if (modeStatus === "ghost") {
             row.metaEl.textContent = `霊界クリア通話${connTxt}`;
+        } else if (modeStatus === "global") {
+            row.metaEl.textContent = `全体クリア通話${connTxt}`;
+        } else if (modeStatus === "cant_talk") {
+            row.metaEl.textContent = `タグにより発言禁止中${connTxt}`;
+        } else if (modeStatus === "cant_hear") {
+            row.metaEl.textContent = `タグにより聴取禁止中${connTxt}`;
         } else if (modeStatus === "blocked") {
             row.metaEl.textContent = `別モードのためミュート中${connTxt}`;
         } else {
@@ -882,7 +929,7 @@ function updateAudioVolumes() {
         }
         row.barWrap.style.display = roomSettings.showDist ? "block" : "none";
         row.barEl.style.width = `${pct}%`;
-        row.barEl.style.background = modeStatus === "ghost" ? "var(--purple)" : (pct > 0 && userPct > 0 ? "var(--green)" : "#334155");
+        row.barEl.style.background = modeStatus === "ghost" ? "var(--purple)" : (modeStatus === "global" ? "var(--accent)" : (pct > 0 && userPct > 0 ? "var(--green)" : "#334155"));
     }
 }
 </script>
