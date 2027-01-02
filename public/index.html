@@ -352,6 +352,12 @@ const peerRows = new Map();
 let latestPlayers = [];
 let latestPeers = [];
 
+const VC_CANT_TALK = 1;
+const VC_CANT_HEAR = 2;
+const VC_DEAD = 4;
+const VC_TALK_WITH_DEAD = 8;
+const VC_GLOBAL = 16;
+
 // YouTube風の単色背景パレット（名前から固定色を決定）
 const AVATAR_COLORS = ["#ef4444", "#f97316", "#eab308", "#22c55e", "#14b8a6", "#06b6d4", "#3b82f6", "#6366f1", "#a855f7", "#ec4899"];
 function getAvatarColor(name) {
@@ -711,12 +717,6 @@ document.addEventListener("visibilitychange", () => {
     }
 });
 
-const VC_CANT_TALK = 1;
-const VC_CANT_HEAR = 2;
-const VC_DEAD = 4;
-const VC_TALK_WITH_DEAD = 8;
-const VC_GLOBAL = 16;
-
 function updateAudioVolumes() {
     const posMap = new Map(latestPlayers.map(p => [p.name, p]));
     const me = posMap.get(myName);
@@ -793,7 +793,7 @@ function updateAudioVolumes() {
                         modeStatus = "blocked";
                     }
                 } else if (isMeDead && !isTargetDead) {
-                    // 死者へ生存者の声: vc:talk_with_dead または観戦者聴取ONなら聞こえる
+                    // 死者へ生存者の声: vc:talk_with_dead または観戦者聴取ONなら観戦カメラ位置からの距離・立体音響で聞こえる
                     if (!canBridgeDead && !roomSettings.specHearAlive) {
                         vol = 0;
                         modeStatus = "blocked";
@@ -837,7 +837,8 @@ function updateAudioVolumes() {
         const connState = pc ? pc.connectionState : "new";
         if (aud && audioCtx) {
             if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
-            const targetFreq = (behindWall && modeStatus !== "ghost" && modeStatus !== "global") ? 550 : 20000;
+            const isClearMode = (modeStatus === "ghost" || modeStatus === "global" || modeStatus === "spectate_hear");
+            const targetFreq = (behindWall && !isClearMode) ? 550 : 20000;
             if (aud.filter) aud.filter.frequency.setTargetAtTime(targetFreq, audioCtx.currentTime, 0.08);
             aud.gain.gain.setTargetAtTime(finalVol, audioCtx.currentTime, 0.05);
             aud.panner.pan.setTargetAtTime(pan, audioCtx.currentTime, 0.05);
@@ -893,6 +894,9 @@ function updateAudioVolumes() {
         if (modeStatus === "ghost") {
             row.gmEl.textContent = "霊界通話(無制限)";
             row.gmEl.className = "tag spec";
+        } else if (modeStatus === "spectate_hear") {
+            row.gmEl.textContent = "観戦聴取(無制限)";
+            row.gmEl.className = "tag adv";
         } else if (modeStatus === "global") {
             row.gmEl.textContent = "全体通話";
             row.gmEl.className = "tag adv";
@@ -910,12 +914,15 @@ function updateAudioVolumes() {
             row.gmEl.className = (isTargetDead || targetGm !== 0) ? tml.cls : "";
         }
 
-        row.wallEl.textContent = (behindWall && modeStatus !== "ghost" && modeStatus !== "global" && roomSettings.showWall) ? "壁越し" : "";
-        row.wallEl.className = (behindWall && modeStatus !== "ghost" && modeStatus !== "global" && roomSettings.showWall) ? "tag wall" : "";
+        const isClearBadge = (modeStatus === "ghost" || modeStatus === "global" || modeStatus === "spectate_hear");
+        row.wallEl.textContent = (behindWall && !isClearBadge && roomSettings.showWall) ? "壁越し" : "";
+        row.wallEl.className = (behindWall && !isClearBadge && roomSettings.showWall) ? "tag wall" : "";
 
         const connTxt = connState === "connected" ? "" : ` (${connState})`;
         if (modeStatus === "ghost") {
             row.metaEl.textContent = `霊界クリア通話${connTxt}`;
+        } else if (modeStatus === "spectate_hear") {
+            row.metaEl.textContent = `観戦クリア聴取${connTxt}`;
         } else if (modeStatus === "global") {
             row.metaEl.textContent = `全体クリア通話${connTxt}`;
         } else if (modeStatus === "cant_talk") {
@@ -929,7 +936,7 @@ function updateAudioVolumes() {
         }
         row.barWrap.style.display = roomSettings.showDist ? "block" : "none";
         row.barEl.style.width = `${pct}%`;
-        row.barEl.style.background = modeStatus === "ghost" ? "var(--purple)" : (modeStatus === "global" ? "var(--accent)" : (pct > 0 && userPct > 0 ? "var(--green)" : "#334155"));
+        row.barEl.style.background = modeStatus === "ghost" ? "var(--purple)" : ((modeStatus === "global" || modeStatus === "spectate_hear") ? "var(--accent)" : (pct > 0 && userPct > 0 ? "var(--green)" : "#334155"));
     }
 }
 </script>

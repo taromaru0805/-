@@ -235,20 +235,22 @@ function handleMcMessage(msgText, client) {
             const sx = grab("lpk_x"), sy = grab("lpk_y"), sz = grab("lpk_z"), syaw = grab("lpk_yaw"), swall = grab("lpk_wall"), smode = grab("lpk_mode"), svc = grab("lpk_vc");
             const prev = mcPositions.get(cmdMeta.name);
             const now = Date.now();
+            const nextVc = svc !== null ? svc : (prev?.vcFlags || 0);
+            const useCamPos = (nextVc & 32) !== 0;
             if (sx !== null && sy !== null && sz !== null) {
                 mcPositions.set(cmdMeta.name, {
                     name: cmdMeta.name,
-                    x: (prev && now - prev.updatedAt < 1200) ? prev.x : sx / 10,
-                    y: (prev && now - prev.updatedAt < 1200) ? prev.y : sy / 10,
-                    z: (prev && now - prev.updatedAt < 1200) ? prev.z : sz / 10,
-                    yaw: (prev && now - prev.updatedAt < 1200) ? prev.yaw : (syaw ?? 0),
-                    wallMask: swall !== null ? swall : (prev?.wallMask || 0),
+                    x: (!useCamPos && prev && now - prev.updatedAt < 1200) ? prev.x : sx / 10,
+                    y: (!useCamPos && prev && now - prev.updatedAt < 1200) ? prev.y : sy / 10,
+                    z: (!useCamPos && prev && now - prev.updatedAt < 1200) ? prev.z : sz / 10,
+                    yaw: (!useCamPos && prev && now - prev.updatedAt < 1200) ? prev.yaw : (syaw ?? 0),
+                    wallMask: useCamPos ? 0 : (swall !== null ? swall : (prev?.wallMask || 0)),
                     gameMode: smode !== null ? smode : (prev?.gameMode ?? 0),
-                    vcFlags: svc !== null ? svc : (prev?.vcFlags || 0),
+                    vcFlags: nextVc,
                     updatedAt: now
                 });
             } else if (prev) {
-                if (swall !== null) prev.wallMask = swall;
+                if (swall !== null) prev.wallMask = useCamPos ? 0 : swall;
                 if (smode !== null) prev.gameMode = smode;
                 if (svc !== null) prev.vcFlags = svc;
             }
@@ -260,6 +262,11 @@ function handleMcMessage(msgText, client) {
                     const name = latestVictimNames[idx];
                     if (name && info?.position) {
                         const prev = mcPositions.get(name);
+                        const useCamPos = ((prev?.vcFlags || 0) & 32) !== 0;
+                        if (useCamPos && prev) {
+                            prev.updatedAt = now;
+                            return;
+                        }
                         mcPositions.set(name, {
                             name,
                             x: info.position.x,
@@ -291,12 +298,17 @@ function handleMcMessage(msgText, client) {
         const name = pl.name || body.sender;
         const pos = pl.position;
         if (name && pos && typeof pos.x === "number") {
+            const prev = mcPositions.get(name);
+            if (((prev?.vcFlags || 0) & 32) !== 0) return;
             mcPositions.set(name, {
                 name,
                 x: pos.x,
                 y: pos.y,
                 z: pos.z,
                 yaw: typeof pl.yRot === "number" ? pl.yRot : 0,
+                wallMask: prev?.wallMask || 0,
+                gameMode: prev?.gameMode ?? 0,
+                vcFlags: prev?.vcFlags || 0,
                 updatedAt: Date.now()
             });
         }
